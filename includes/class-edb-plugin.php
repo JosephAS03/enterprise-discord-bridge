@@ -3,11 +3,17 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/trait-edb-server-membership.php';
+
 class EDB_Plugin {
+    use EDB_Server_Membership;
+
     const OPTION_KEY = 'edb_settings';
     const RESET_SECRET_OPTION = 'edb_bot_shared_secret';
     const NONCE_ACTION = 'edb_action';
     const CRON_HOOK = 'edb_dynamic_role_sync_event';
+    const QUEUE_CRON_HOOK = 'edb_queued_discord_sync_event';
+    const RULE_SERVER_MEMBERSHIPS_META = '_edb_rule_server_memberships';
     const GUILD_CACHE_META = 'edb_discord_guilds';
     const GUILD_CACHE_AT_META = 'edb_discord_guilds_refreshed_at';
     const PRIMARY_ROLE_NAMES_META = 'edb_discord_primary_role_names';
@@ -24,7 +30,7 @@ class EDB_Plugin {
     protected static $instance = null;
     protected $role_cache = array();
     protected $named_role_cache = array();
-    protected $guild_member_id_cache = array();
+    protected $queue_schedule_pending = false;
 
     public static function instance() {
         if (!self::$instance) {
@@ -40,6 +46,7 @@ class EDB_Plugin {
 
     public static function deactivate() {
         wp_clear_scheduled_hook(self::CRON_HOOK);
+        wp_clear_scheduled_hook(self::QUEUE_CRON_HOOK);
         flush_rewrite_rules(false);
     }
 
@@ -55,7 +62,17 @@ class EDB_Plugin {
         add_action('profile_update', array($this, 'trigger_portal_user_sync'), 20, 2);
         add_action('user_register', array($this, 'trigger_portal_user_sync'), 20, 1);
         add_action('set_user_role', array($this, 'trigger_portal_user_sync_from_role'), 20, 3);
+        add_action('add_user_role', array($this, 'queue_server_membership_user_sync'), 20, 1);
+        add_action('remove_user_role', array($this, 'queue_server_membership_user_sync'), 20, 1);
         add_action('set_object_terms', array($this, 'queue_sync_for_user_taxonomy'), 20, 6);
+        add_action('deleted_term_relationships', array($this, 'queue_sync_for_deleted_taxonomy_relationships'), 20, 3);
+        add_action('edited_term', array($this, 'queue_server_membership_term_sync'), 20, 3);
+        add_action('delete_term', array($this, 'queue_server_membership_term_sync'), 20, 3);
+        add_action('added_user_meta', array($this, 'queue_server_membership_meta_sync'), 20, 3);
+        add_action('updated_user_meta', array($this, 'queue_server_membership_meta_sync'), 20, 3);
+        add_action('deleted_user_meta', array($this, 'queue_server_membership_meta_sync'), 20, 3);
+        add_action('update_option_' . self::OPTION_KEY, array($this, 'queue_server_membership_settings_sync'), 20, 2);
+        add_action(self::QUEUE_CRON_HOOK, array($this, 'run_queued_syncs'));
         add_action('wp_login', array($this, 'trigger_portal_user_sync_on_login'), 20, 2);
         add_action('eum_profile_change_applied', array($this, 'trigger_portal_user_sync_from_profile_change'), 20, 2);
         add_action('eum_user_hire_applied', array($this, 'trigger_portal_user_sync_from_hire'), 20, 3);
@@ -108,7 +125,6 @@ class EDB_Plugin {
             'oauth_scopes' => 'identify email guilds guilds.join',
             'allow_login' => 1,
             'auto_link_by_email' => 0,
-            'auto_join_primary_guild' => 1,
             'auto_sync_on_link' => 1,
             'dm_prefix_sender' => 1,
             'activity_log_channel_id' => '',
@@ -118,6 +134,7 @@ class EDB_Plugin {
             'role_rules_json' => "[]",
             'secondary_guild_rules_json' => "[]",
             'secondary_named_role_guilds' => '',
+            'server_membership_rules' => '',
             'primary_role_authenticated' => 'Authenticated Portal User',
             'primary_role_community' => 'Community',
             'primary_role_alumni' => 'JAS Enterprises Alumni',
@@ -160,7 +177,7 @@ class EDB_Plugin {
         $out['oauth_scopes'] = sanitize_text_field(isset($input['oauth_scopes']) ? $input['oauth_scopes'] : 'identify email guilds guilds.join');
         $out['allow_login'] = empty($input['allow_login']) ? 0 : 1;
         $out['auto_link_by_email'] = empty($input['auto_link_by_email']) ? 0 : 1;
-        $out['auto_join_primary_guild'] = empty($input['auto_join_primary_guild']) ? 0 : 1;
+        unset($out['auto_join_primary_guild']);
         $out['auto_sync_on_link'] = empty($input['auto_sync_on_link']) ? 0 : 1;
         $out['dm_prefix_sender'] = empty($input['dm_prefix_sender']) ? 0 : 1;
         $out['activity_log_channel_id'] = sanitize_text_field(isset($input['activity_log_channel_id']) ? $input['activity_log_channel_id'] : '');
@@ -173,6 +190,15 @@ class EDB_Plugin {
             isset($input['secondary_named_role_guilds']) ? $input['secondary_named_role_guilds'] : '',
             $out['guild_id']
         ));
+        if (isset($input['server_membership_rules']) && is_string($input['server_membership_rules'])) {
+            $text = $this->sanitize_role_map_text(wp_unslash($input['server_membership_rules']));
+            $rules = $this->parse_server_membership_rules($text);
+            if (is_wp_error($rules)) {
+                add_settings_error(self::OPTION_KEY, $rules->get_error_code(), $rules->get_error_message());
+            } else {
+                $out['server_membership_rules'] = $text;
+            }
+        }
         $out['primary_role_authenticated'] = sanitize_text_field(isset($input['primary_role_authenticated']) ? $input['primary_role_authenticated'] : 'Authenticated Portal User');
         $out['primary_role_community'] = sanitize_text_field(isset($input['primary_role_community']) ? $input['primary_role_community'] : 'Community');
         $out['primary_role_alumni'] = sanitize_text_field(isset($input['primary_role_alumni']) ? $input['primary_role_alumni'] : 'JAS Enterprises Alumni');
@@ -233,6 +259,7 @@ class EDB_Plugin {
         echo '<div class="wrap edb-admin-shell">';
         echo '<div class="edb-pagehead"><div><h1>Discord Bridge</h1><p>OAuth, messaging, guild membership, password resets, and dynamic Discord role sync for your Enterprise portal.</p></div>';
         echo '<div class="edb-pagehead__actions"><a class="button button-primary" href="' . esc_url(admin_url('admin.php?page=edb-discord-message')) . '">Open Message Center</a><a class="button" href="' . esc_url(admin_url('admin.php?page=edb-discord-sync')) . '">Open Role Sync</a></div></div>';
+        settings_errors(self::OPTION_KEY);
         if ($notice) {
             echo '<div class="notice notice-success is-dismissible"><p>' . esc_html($notice) . '</p></div>';
         }
@@ -254,7 +281,6 @@ class EDB_Plugin {
         echo '<div class="edb-card"><h2>Portal Behavior</h2>';
         $this->settings_field('Allow Discord Login', '<label><input type="checkbox" name="' . esc_attr(self::OPTION_KEY) . '[allow_login]" value="1" ' . checked(1, $settings['allow_login'], false) . '> Allow a linked Discord account to sign into WordPress</label>');
         $this->settings_field('Auto-link by Email', '<label><input type="checkbox" name="' . esc_attr(self::OPTION_KEY) . '[auto_link_by_email]" value="1" ' . checked(1, $settings['auto_link_by_email'], false) . '> Link first login if Discord email matches exactly one WordPress user</label>');
-        $this->settings_field('Auto-join Primary Guild', '<label><input type="checkbox" name="' . esc_attr(self::OPTION_KEY) . '[auto_join_primary_guild]" value="1" ' . checked(1, $settings['auto_join_primary_guild'], false) . '> Add newly authenticated users to the main guild automatically</label>');
         $this->settings_field('Auto-sync Roles on Link', '<label><input type="checkbox" name="' . esc_attr(self::OPTION_KEY) . '[auto_sync_on_link]" value="1" ' . checked(1, $settings['auto_sync_on_link'], false) . '> Run a role sync as soon as a user links Discord</label>');
         $this->settings_field('DM Prefix Sender', '<label><input type="checkbox" name="' . esc_attr(self::OPTION_KEY) . '[dm_prefix_sender]" value="1" ' . checked(1, $settings['dm_prefix_sender'], false) . '> Prefix outgoing DMs with the sender name and email</label>');
         $this->settings_field('Activity Log Channel ID', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[activity_log_channel_id]" value="' . esc_attr($settings['activity_log_channel_id']) . '"><p class="description">Bot and portal actions are posted to this Discord channel when it is set.</p>');
@@ -279,6 +305,12 @@ class EDB_Plugin {
         echo '<textarea name="' . esc_attr(self::OPTION_KEY) . '[primary_role_maps_text]" rows="13" class="large-text code">' . esc_textarea($settings['primary_role_maps_text']) . '</textarea>';
         echo '<div class="edb-codehint"><pre>' . esc_html("Role: administrator={123456789012345678}\nGroup: 42={234567890123456789}\nPath: 81={345678901234567890}\nPath+Title: 81:eum_job_title:23={345678901234567891}\nProject: 64={456789012345678901}\nLocation: 17={567890123456789012}\nUser: wp:123={678901234567890123}\nUser: discord:111122223333444455={789012345678901234}\nEvent: 42:invited={890123456789012345}\nEvent: 42:accepted={901234567890123456}\nEvent: 42:declined={112233445566778899}") . '</pre></div>';
         echo '</div>';
+
+        echo '<div class="edb-card edb-card--wide"><h2>Server Membership Rules</h2>';
+        echo '<label for="edb-server-membership-rules">Server ID and portal conditions</label>';
+        echo '<textarea id="edb-server-membership-rules" name="' . esc_attr(self::OPTION_KEY) . '[server_membership_rules]" rows="6" class="large-text code" placeholder="123456789012345678 = PATH:81 &amp; GROUP:42">' . esc_textarea($settings['server_membership_rules']) . '</textarea>';
+        echo '<p class="description">Use one rule per line. Join conditions with &amp; to require all of them. Add more lines for the same server to allow other combinations. Supported conditions are PATH, GROUP, PROJECT, LOCATION, TITLE, USER (WordPress user ID), and ROLE (WordPress role slug). Paths and locations include child terms.</p>';
+        echo '<p class="description">Rules add eligible linked accounts with server-join permission. The bot needs permission to add and kick members in each destination. Rules remove only memberships they added. Adds through /add-member or /restore-member are exempt from rule removal.</p></div>';
 
         echo '<div class="edb-card"><h2>Role Matching in Other Servers</h2>';
         echo '<label for="edb-named-role-guilds">Discord server IDs</label>';
@@ -731,14 +763,46 @@ class EDB_Plugin {
                 && EUM_Discord_Groups::is_backfilling_users();
             if ($taxonomy === 'eum_user_group' && !$is_group_backfill && trim((string) get_user_meta($user_id, 'edb_discord_user_id', true)) !== '') {
                 try {
-                    if ($this->sync_user_roles($user_id)) {
-                        return;
-                    }
+                    $this->sync_user_roles($user_id);
                 } catch (Throwable $e) {
                     // Keep the queued sync below as a retry if an immediate Discord request fails.
                 }
             }
             $this->queue_sync_request($user_id, 'portal_user_taxonomy_update');
+        }
+    }
+
+    public function queue_sync_for_deleted_taxonomy_relationships($user_id, $term_ids, $taxonomy) {
+        if (in_array($taxonomy, array('eum_user_group', 'eum_project', 'eum_job_path', 'eum_location'), true) && get_userdata($user_id)) {
+            $this->queue_server_membership_user_sync($user_id);
+        }
+    }
+
+    public function queue_server_membership_user_sync($user_id) {
+        if ((int) $user_id > 0) {
+            $this->queue_sync_request($user_id, 'server_membership_change');
+        }
+    }
+
+    public function queue_server_membership_term_sync($term_id, $taxonomy_term_id, $taxonomy) {
+        if (in_array($taxonomy, array('eum_user_group', 'eum_project', 'eum_job_path', 'eum_location'), true)) {
+            $this->queue_sync_request(0, 'server_membership_terms_updated', true);
+        }
+    }
+
+    public function queue_server_membership_meta_sync($meta_id, $user_id, $key) {
+        $watched = array(
+            'edb_discord_user_id', 'edb_discord_scope', 'eum_terminated', 'system:eum_terminated', 'status',
+            'tax:eum_job_path', 'tax:eum_user_group', 'tax:eum_location', 'tax:eum_project', 'job_title', 'eum_text_fields',
+        );
+        if (in_array($key, $watched, true)) {
+            $this->queue_server_membership_user_sync($user_id);
+        }
+    }
+
+    public function queue_server_membership_settings_sync($old, $new) {
+        if (($old['server_membership_rules'] ?? '') !== ($new['server_membership_rules'] ?? '')) {
+            $this->queue_sync_request(0, 'server_membership_rules_updated', true);
         }
     }
 
@@ -854,12 +918,15 @@ class EDB_Plugin {
 
     protected function kick_sync_queue_runner() {
         $this->ensure_cron_schedule();
-        if (function_exists('wp_schedule_single_event') && function_exists('wp_next_scheduled')) {
-            $soon = time() + 15;
-            $next = wp_next_scheduled(self::CRON_HOOK);
-            if ($next === false || (int) $next > ($soon + 45)) {
-                wp_schedule_single_event($soon, self::CRON_HOOK);
-            }
+        if (!$this->queue_schedule_pending) {
+            $this->queue_schedule_pending = true;
+            add_action('shutdown', array($this, 'schedule_queued_sync'), 99);
+        }
+    }
+
+    public function schedule_queued_sync() {
+        if (wp_next_scheduled(self::QUEUE_CRON_HOOK) === false) {
+            wp_schedule_single_event(time(), self::QUEUE_CRON_HOOK);
         }
         if (function_exists('spawn_cron')) {
             spawn_cron(time());
@@ -889,8 +956,12 @@ class EDB_Plugin {
             return $result;
         }
 
+        $settings = $this->settings();
+        $rules = $this->parse_server_membership_rules($settings['server_membership_rules']);
         foreach ($user_ids as $user_id) {
-            if ($this->safe_run_single_user_sync($user_id)) {
+            $membership_ok = $this->reconcile_server_memberships($user_id, $rules);
+            $roles_ok = $this->safe_run_single_user_sync($user_id);
+            if ($membership_ok && $roles_ok) {
                 $result['synced_user_ids'][] = $user_id;
             } else {
                 $result['failed_user_ids'][] = $user_id;
@@ -1101,7 +1172,7 @@ class EDB_Plugin {
         echo $this->render_message_filters_modal($data);
         echo $this->render_message_fields_modal($columns, $default_columns_wp, $default_columns_discord);
         echo $this->render_message_send_modal();
-        echo $this->render_message_utilities_modal($known_guilds);
+        echo $this->render_message_utilities_modal();
         echo $this->render_message_tester_modal($known_guilds, $data['users']);
         echo '</div>';
         return ob_get_clean();
@@ -1201,25 +1272,17 @@ class EDB_Plugin {
         return ob_get_clean();
     }
 
-    protected function render_message_utilities_modal($known_guilds) {
+    protected function render_message_utilities_modal() {
         ob_start();
         echo '<div class="edb-modal" data-edb-modal="utilities" hidden><div class="edb-modal__backdrop" data-edb-close-modal="utilities"></div><div class="edb-modal__dialog"><button type="button" class="edb-modal__close" data-edb-close-modal="utilities" aria-label="Close">×</button>';
-        echo '<h2>Selected User Utilities</h2><p class="description">Utilities apply to selected portal users. Guild-only Discord members are ignored for force join and role sync because those actions need a linked WordPress user with a stored Discord token.</p>';
+        echo '<h2>Selected User Utilities</h2><p class="description">These utilities apply to selected portal users with linked Discord accounts.</p>';
         echo '<form method="post" data-edb-selection-form="utilities">';
         wp_nonce_field(self::NONCE_ACTION, 'edb_nonce');
         echo '<input type="hidden" name="edb_action" value="member_utility_ui">';
         echo '<input type="hidden" name="edb_selected_user_ids" value="">';
         echo '<p class="description" data-edb-selected-summary>Choose one or more people in the table first.</p>';
-        $guild_select = '<select name="edb_target_guild_id"><option value="">Primary guild</option>';
-        foreach ($known_guilds as $guild_id => $guild_label) {
-            $guild_select .= '<option value="' . esc_attr($guild_id) . '">' . esc_html($guild_label) . '</option>';
-        }
-        $guild_select .= '</select>';
-        echo '<div class="edb-modal-grid">';
-        $this->settings_field('Target Guild', $guild_select);
-        $this->settings_field('Custom Guild ID', '<input class="regular-text" name="edb_target_guild_id_custom" placeholder="Optional override">');
-        echo '</div>';
-        echo '<div class="edb-modal-actions"><button type="submit" class="button" name="edb_utility" value="refresh_guilds">Refresh Guild Lists</button><button type="submit" class="button" name="edb_utility" value="force_join_guild">Force Join Selected Guild</button><button type="submit" class="button button-primary" name="edb_utility" value="sync_roles">Sync Roles</button></div>';
+        echo '<div class="edb-modal-actions"><button type="submit" class="button" name="edb_utility" value="refresh_guilds">Refresh Guild Lists</button><button type="submit" class="button button-primary" name="edb_utility" value="sync_roles">Sync Roles</button></div>';
+        echo '<p class="description">To add someone to a Discord server manually, use /add-member in Discord.</p>';
         echo '</form></div></div>';
         return ob_get_clean();
     }
@@ -2016,9 +2079,6 @@ class EDB_Plugin {
         $this->sync_portal_discord_group_status($user_id);
         $this->refresh_user_guild_cache($user_id);
         $settings = $this->settings();
-        if (!empty($settings['auto_join_primary_guild']) && $this->user_has_guild_join_scope($user_id)) {
-            $this->force_join_primary_guild($user_id);
-        }
         if (!empty($settings['auto_sync_on_link'])) {
             $this->sync_user_roles($user_id);
         }
@@ -2120,28 +2180,7 @@ class EDB_Plugin {
                 $this->redirect_with_notice('Guild lists refreshed.');
             }
             if ($utility === 'force_join' || $utility === 'force_join_guild') {
-                $target_guild_id = $this->resolve_target_guild_id(isset($_POST['edb_target_guild_id']) ? wp_unslash($_POST['edb_target_guild_id']) : '', isset($_POST['edb_target_guild_id_custom']) ? wp_unslash($_POST['edb_target_guild_id_custom']) : '');
-                $joined = 0;
-                $needs_permission = 0;
-                $failed = 0;
-                foreach ($user_ids as $user_id) {
-                    if (!$this->user_has_guild_join_scope($user_id)) {
-                        $needs_permission++;
-                    } elseif ($this->force_join_guild($user_id, $target_guild_id)) {
-                        $joined++;
-                    } else {
-                        $failed++;
-                    }
-                }
-                $guild_label = $target_guild_id ? $target_guild_id : 'primary guild';
-                $notice = 'Guild join result for ' . $guild_label . ': ' . $joined . ' added';
-                if ($needs_permission) {
-                    $notice .= '; ' . $needs_permission . ' need to reconnect Discord in the portal and approve guilds.join';
-                }
-                if ($failed) {
-                    $notice .= '; ' . $failed . ' could not be added';
-                }
-                $this->redirect_with_notice($notice . '.');
+                $this->redirect_with_notice('Use /add-member in Discord to add a member manually.');
             }
             if ($utility === 'sync_roles') {
                 foreach ($user_ids as $user_id) {
@@ -2372,79 +2411,6 @@ class EDB_Plugin {
         return $sanitized;
     }
 
-    public function force_join_primary_guild($user_id) {
-        return $this->force_join_guild($user_id, '');
-    }
-
-    public function force_join_guild($user_id, $guild_id = '') {
-        $settings = $this->settings();
-        $target_guild_id = $guild_id ? sanitize_text_field((string) $guild_id) : sanitize_text_field((string) $settings['guild_id']);
-        $discord_id = get_user_meta($user_id, 'edb_discord_user_id', true);
-        if (!$this->user_has_guild_join_scope($user_id)) {
-            return false;
-        }
-        $access = $this->get_user_access_token($user_id);
-        if (!$target_guild_id || !$discord_id || !$access) {
-            return false;
-        }
-        $resp = $this->discord_api('PUT', '/guilds/' . $target_guild_id . '/members/' . $discord_id, array(
-            'access_token' => $access,
-        ), true);
-        if ($resp['code'] === 201 || $resp['code'] === 204) {
-            $this->refresh_user_guild_cache($user_id);
-            $target_guild_id = (string)$target_guild_id;
-            $discord_id = (string)$discord_id;
-            if (isset($this->guild_member_id_cache[$target_guild_id])) {
-                $this->guild_member_id_cache[$target_guild_id][$discord_id] = true;
-            }
-            return true;
-        }
-        return false;
-    }
-
-    protected function guild_member_exists($guild_id, $discord_id) {
-        $guild_id = sanitize_text_field((string) $guild_id);
-        $discord_id = sanitize_text_field((string) $discord_id);
-        if ($guild_id === '' || $discord_id === '') {
-            return false;
-        }
-        $members = $this->guild_member_id_map($guild_id);
-        return isset($members[$discord_id]);
-    }
-
-    protected function guild_member_id_map($guild_id) {
-        $guild_id = sanitize_text_field((string) $guild_id);
-        if ($guild_id === '') {
-            return array();
-        }
-        if (isset($this->guild_member_id_cache[$guild_id])) {
-            return $this->guild_member_id_cache[$guild_id];
-        }
-        $members = $this->get_guild_members($guild_id, 100);
-        $ids = array();
-        foreach ((array) $members as $member) {
-            $discord_id = (string) ($member['user']['id'] ?? '');
-            if ($discord_id !== '') {
-                $ids[$discord_id] = true;
-            }
-        }
-        $this->guild_member_id_cache[$guild_id] = $ids;
-        return $ids;
-    }
-
-    protected function ensure_user_in_guild($user_id, $guild_id) {
-        $user_id = (int) $user_id;
-        $guild_id = sanitize_text_field((string) $guild_id);
-        $discord_id = trim((string) get_user_meta($user_id, 'edb_discord_user_id', true));
-        if ($user_id <= 0 || $guild_id === '' || $discord_id === '') {
-            return false;
-        }
-        if ($this->guild_member_exists($guild_id, $discord_id)) {
-            return true;
-        }
-        return $this->force_join_guild($user_id, $guild_id);
-    }
-
     public function send_dm($discord_user_id, $message, $actor_user_id = 0) {
         $settings = $this->settings();
         if (!empty($settings['dm_prefix_sender']) && $actor_user_id) {
@@ -2640,8 +2606,21 @@ class EDB_Plugin {
     }
 
     public function run_dynamic_role_sync() {
+        $settings = $this->settings();
+        $rules = $this->parse_server_membership_rules($settings['server_membership_rules']);
+        $linked_ids = array();
         foreach ($this->get_linked_users() as $user) {
+            $linked_ids[] = (int) $user->ID;
+            $this->reconcile_server_memberships($user->ID, $rules);
             $this->sync_user_roles($user->ID);
+        }
+        // A user can lose their Discord link while a rule still owns an older membership.
+        foreach (get_users(array(
+            'fields' => 'ID',
+            'meta_key' => self::RULE_SERVER_MEMBERSHIPS_META,
+            'exclude' => $linked_ids,
+        )) as $user_id) {
+            $this->reconcile_server_memberships($user_id, $rules);
         }
         $this->sync_primary_guild_community_roles();
     }
@@ -2671,14 +2650,8 @@ class EDB_Plugin {
             $rule_matches = $is_terminated ? array() : $this->get_rule_matches($primary_rules, $user_id);
             $managed_pool = array_unique(array_merge($primary['managed_pool'], $this->rule_role_ids($primary_rules)));
             $desired = array_unique(array_merge($primary['desired'], $rule_matches));
-            $primary_sync_succeeded = !array_key_exists('sync_succeeded', $primary) || !empty($primary['sync_succeeded']);
-            $member_ready = $is_terminated
-                ? $this->guild_member_exists($settings['guild_id'], $discord_id)
-                : $this->ensure_user_in_guild($user_id, $settings['guild_id']);
-            $primary_roles_applied = $primary_sync_succeeded && ($member_ready
-                ? $this->apply_roles_to_member($settings['guild_id'], $discord_id, $desired, $managed_pool)
-                : $is_terminated);
-            if ($primary_roles_applied && $primary_sync_succeeded) {
+            $primary_sync_succeeded = !empty($primary['sync_succeeded']);
+            if ($primary_sync_succeeded && $this->apply_roles_to_member($settings['guild_id'], $discord_id, $desired, $managed_pool)) {
                 update_user_meta($user_id, self::PRIMARY_ROLE_NAMES_META, $primary['labels']);
                 update_user_meta($user_id, self::PRIMARY_ROLE_IDS_META, $desired);
                 update_user_meta($user_id, self::PRIMARY_ROLE_SYNC_AT_META, time());
@@ -2686,9 +2659,7 @@ class EDB_Plugin {
             } else {
                 $error = !$primary_sync_succeeded
                     ? 'Discord roles could not be listed. Try syncing again.'
-                    : ((!$member_ready && !$is_terminated)
-                        ? 'Discord could not restore server membership. The linked user must have granted the guilds.join permission.'
-                        : 'Discord rejected the primary guild role update.');
+                    : 'Discord rejected the primary guild role update.';
                 update_user_meta($user_id, self::PRIMARY_ROLE_SYNC_ERROR_META, current_time('mysql') . ' - ' . $error);
                 $sync_succeeded = false;
             }
@@ -2709,27 +2680,7 @@ class EDB_Plugin {
                 $desired = array_merge($desired, array_map('strval', array_keys($matches)));
             }
 
-            if (empty($managed)) {
-                continue;
-            }
-            if (!$rules) {
-                $member = $this->get_guild_member($guild_id, $discord_id, $status);
-                if ($status === 404) {
-                    continue;
-                }
-                if (!isset($member['roles']) || !is_array($member['roles'])
-                    || !$this->apply_roles_to_member_snapshot($guild_id, $discord_id, $member['roles'], $desired, $managed)) {
-                    $sync_succeeded = false;
-                }
-                continue;
-            }
-
-            $member_ready = $is_terminated
-                ? $this->guild_member_exists($guild_id, $discord_id)
-                : $this->ensure_user_in_guild($user_id, $guild_id);
-            if ($member_ready && !$this->apply_roles_to_member($guild_id, $discord_id, $desired, $managed)) {
-                $sync_succeeded = false;
-            } elseif (!$member_ready && !$is_terminated) {
+            if ($managed && !$this->apply_roles_to_member($guild_id, $discord_id, $desired, $managed)) {
                 $sync_succeeded = false;
             }
         }
@@ -3368,9 +3319,10 @@ class EDB_Plugin {
         return $roles;
     }
 
-    protected function get_guild_member($guild_id, $discord_id, &$status = null) {
+    protected function get_guild_member($guild_id, $discord_id, &$status = null, &$api_code = null) {
         $resp = $this->discord_api('GET', '/guilds/' . $guild_id . '/members/' . $discord_id, null, true);
         $status = (int) $resp['code'];
+        $api_code = (int) ($resp['body']['code'] ?? 0);
         return ($status === 200 && is_array($resp['body'])) ? $resp['body'] : array();
     }
 
@@ -3491,7 +3443,10 @@ class EDB_Plugin {
     }
 
     protected function apply_roles_to_member($guild_id, $discord_id, $desired_managed_roles, $managed_pool) {
-        $member = $this->get_guild_member($guild_id, $discord_id);
+        $member = $this->get_guild_member($guild_id, $discord_id, $status, $api_code);
+        if ($status === 404 && $api_code === 10007) {
+            return true;
+        }
         if (!isset($member['roles']) || !is_array($member['roles'])) {
             return false;
         }
@@ -3551,12 +3506,13 @@ class EDB_Plugin {
         return array_values(array_unique(array_filter($names)));
     }
 
-    protected function user_taxonomy_term_ids($user_id, $taxonomy, $include_ancestors = false) {
-        if (!$user_id || !taxonomy_exists($taxonomy)) {
+    protected function user_taxonomy_term_ids($user_id, $taxonomy, $include_ancestors = false, &$lookup_failed = null, $include_legacy_meta = true) {
+        $lookup_failed = !$user_id || !taxonomy_exists($taxonomy);
+        if ($lookup_failed) {
             return array();
         }
         $ids = array();
-        if (class_exists('EUM_Profiles') && method_exists('EUM_Profiles', 'get_field_raw_value')) {
+        if ($include_legacy_meta && class_exists('EUM_Profiles') && method_exists('EUM_Profiles', 'get_field_raw_value')) {
             $raw = EUM_Profiles::get_field_raw_value((int) $user_id, 'tax:' . $taxonomy);
             if (is_array($raw)) {
                 $ids = array_merge($ids, array_map('intval', $raw));
@@ -3565,14 +3521,17 @@ class EDB_Plugin {
             }
         }
         $term_ids = wp_get_object_terms($user_id, $taxonomy, array('fields' => 'ids'));
-        if (is_array($term_ids) && !is_wp_error($term_ids)) {
+        $lookup_failed = is_wp_error($term_ids);
+        if (is_array($term_ids)) {
             $ids = array_merge($ids, array_map('intval', $term_ids));
         }
-        $meta_value = get_user_meta($user_id, 'tax:' . $taxonomy, true);
-        if (is_array($meta_value)) {
-            $ids = array_merge($ids, array_map('intval', $meta_value));
-        } elseif ((int) $meta_value > 0) {
-            $ids[] = (int) $meta_value;
+        if ($include_legacy_meta) {
+            $meta_value = get_user_meta($user_id, 'tax:' . $taxonomy, true);
+            if (is_array($meta_value)) {
+                $ids = array_merge($ids, array_map('intval', $meta_value));
+            } elseif ((int) $meta_value > 0) {
+                $ids[] = (int) $meta_value;
+            }
         }
         $ids = array_values(array_filter(array_map('intval', $ids)));
         if ($include_ancestors) {
@@ -4294,8 +4253,10 @@ class EDB_Plugin {
                 'message' => 'That user must open their Discord Account page in the portal, choose Grant server restore permission, and approve guilds.join before they can be restored.',
             ), 409);
         }
-        if (!$this->force_join_guild($target_user_id, $server_id)) {
-            return new WP_REST_Response(array('ok' => false, 'message' => 'Discord could not add that account even though server-restore permission is recorded. Check the bot and server configuration.'), 502);
+        $result = $this->add_discord_member_manually($target_user_id, $server_id);
+        if (is_wp_error($result)) {
+            $status = $result->get_error_code() === 'edb_membership_busy' ? 409 : 502;
+            return new WP_REST_Response(array('ok' => false, 'message' => $result->get_error_message()), $status);
         }
         $this->safe_run_single_user_sync($target_user_id);
         $this->log_configured_activity_message($this->format_activity_message($explicit_server ? 'discord_member_add' : 'discord_member_restore', array(
@@ -6037,7 +5998,7 @@ class EDB_Plugin {
                 $this->refresh_user_guild_cache($user_id);
             }
             if (method_exists($this, 'sync_user_roles')) {
-                $this->sync_user_roles($user_id);
+                return $this->sync_user_roles($user_id);
             }
             return true;
         } catch (Throwable $e) {
