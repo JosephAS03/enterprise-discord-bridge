@@ -23,6 +23,7 @@ class EDB_Plugin {
 
     protected static $instance = null;
     protected $role_cache = array();
+    protected $named_role_cache = array();
     protected $guild_member_id_cache = array();
 
     public static function instance() {
@@ -116,7 +117,7 @@ class EDB_Plugin {
             'primary_role_maps_text' => '',
             'role_rules_json' => "[]",
             'secondary_guild_rules_json' => "[]",
-            'auto_create_primary_roles' => 1,
+            'secondary_named_role_guilds' => '',
             'primary_role_authenticated' => 'Authenticated Portal User',
             'primary_role_community' => 'Community',
             'primary_role_alumni' => 'JAS Enterprises Alumni',
@@ -168,7 +169,10 @@ class EDB_Plugin {
         $out['primary_role_maps_text'] = $this->sanitize_role_map_text(isset($input['primary_role_maps_text']) ? wp_unslash($input['primary_role_maps_text']) : '');
         $out['role_rules_json'] = $this->sanitize_json_blob(isset($input['role_rules_json']) ? wp_unslash($input['role_rules_json']) : '[]');
         $out['secondary_guild_rules_json'] = $this->sanitize_json_blob(isset($input['secondary_guild_rules_json']) ? wp_unslash($input['secondary_guild_rules_json']) : '[]');
-        $out['auto_create_primary_roles'] = empty($input['auto_create_primary_roles']) ? 0 : 1;
+        $out['secondary_named_role_guilds'] = implode("\n", $this->secondary_named_role_guild_ids(
+            isset($input['secondary_named_role_guilds']) ? $input['secondary_named_role_guilds'] : '',
+            $out['guild_id']
+        ));
         $out['primary_role_authenticated'] = sanitize_text_field(isset($input['primary_role_authenticated']) ? $input['primary_role_authenticated'] : 'Authenticated Portal User');
         $out['primary_role_community'] = sanitize_text_field(isset($input['primary_role_community']) ? $input['primary_role_community'] : 'Community');
         $out['primary_role_alumni'] = sanitize_text_field(isset($input['primary_role_alumni']) ? $input['primary_role_alumni'] : 'JAS Enterprises Alumni');
@@ -258,23 +262,28 @@ class EDB_Plugin {
         echo '<div class="edb-callout"><strong>Useful URLs</strong><ul><li>OAuth callback: <code>' . esc_html(home_url('/?edb_discord_oauth=callback')) . '</code></li><li>Password reset start: <code>' . esc_html($this->password_reset_landing_url()) . '</code></li><li>Bot password reset endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/password-reset-command')) . '</code></li><li>Bot role sync endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/role-sync')) . '</code></li><li>Bot guild refresh endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/guilds-refresh')) . '</code></li><li>Bot automation endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/automation-pass')) . '</code></li><li>Bot timeclock endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/timeclock-command')) . '</code></li><li>Bot profile endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/profile-command')) . '</code></li><li>Bot Discord permissions endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/discord-permissions-command')) . '</code></li><li>Bot attention endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/attention-command')) . '</code></li><li>Bot leave endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/leave-command')) . '</code></li><li>Bot availability endpoint: <code>' . esc_html($this->bridge_rest_url('/edb/v1/availability-command')) . '</code></li></ul></div>';
         echo '</div>';
 
-        echo '<div class="edb-card"><h2>Primary Guild Auto Roles</h2>';
-        $this->settings_field('Enable Auto-created Roles', '<label><input type="checkbox" name="' . esc_attr(self::OPTION_KEY) . '[auto_create_primary_roles]" value="1" ' . checked(1, $settings['auto_create_primary_roles'], false) . '> Create and manage roles automatically in the primary guild</label>');
+        echo '<div class="edb-card"><h2>Match Existing Primary Guild Roles</h2>';
         $this->settings_field('Authenticated Role', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_authenticated]" value="' . esc_attr($settings['primary_role_authenticated']) . '">');
         $this->settings_field('Community Role', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_community]" value="' . esc_attr($settings['primary_role_community']) . '">');
         $this->settings_field('Alumni Role', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_alumni]" value="' . esc_attr($settings['primary_role_alumni']) . '">');
         $this->settings_field('Clocked In Role', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_clocked_in]" value="' . esc_attr($settings['primary_role_clocked_in']) . '">');
         $this->settings_field('Scheduled Now Role', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_scheduled_now]" value="' . esc_attr($settings['primary_role_scheduled_now']) . '">');
-        $this->settings_field('Path ID Role Prefix', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_job_path_prefix]" value="' . esc_attr($settings['primary_role_job_path_prefix']) . '">');
-        $this->settings_field('Group ID Role Prefix', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_group_prefix]" value="' . esc_attr($settings['primary_role_group_prefix']) . '">');
-        $this->settings_field('Project ID Role Prefix', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_project_prefix]" value="' . esc_attr($settings['primary_role_project_prefix']) . '">');
-        echo '<p class="description">Path, group, and project roles are auto-created by portal ID, such as Path: 81, Group: 42, and Project: 64. Existing Discord roles with those exact names are reused. The Discord Connected and Discord Not Connected groups sync to roles with those exact names.</p>';
+        $this->settings_field('Additional Path Role Prefix', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_job_path_prefix]" value="' . esc_attr($settings['primary_role_job_path_prefix']) . '">');
+        $this->settings_field('Additional Group Role Prefix', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_group_prefix]" value="' . esc_attr($settings['primary_role_group_prefix']) . '">');
+        $this->settings_field('Additional Project Role Prefix', '<input class="regular-text" name="' . esc_attr(self::OPTION_KEY) . '[primary_role_project_prefix]" value="' . esc_attr($settings['primary_role_project_prefix']) . '">');
+        echo '<p class="description">Create roles in Discord using names like PATH:81, GROUP:42, PROJECT:64, LOCATION:17, TITLE:23, PATH+TITLE:81:23, or ROLE:manager. The bridge uses existing roles and removes assignments when a member no longer matches. Names are case-insensitive and may include spaces after the colon. The bot can manage roles below its highest role.</p>';
         echo '</div>';
 
         echo '<div class="edb-card edb-card--wide"><h2>Easy Primary Guild Role Maps</h2>';
-        echo '<p class="description">Optional overrides for existing Discord role IDs. Use portal IDs or slugs on the left and Discord role IDs on the right. Auto ID roles above do not require entries here.</p>';
+        echo '<p class="description">Optional overrides for existing Discord role IDs. Use portal IDs or slugs on the left and Discord role IDs on the right. Roles matched by name do not require entries here.</p>';
         echo '<textarea name="' . esc_attr(self::OPTION_KEY) . '[primary_role_maps_text]" rows="13" class="large-text code">' . esc_textarea($settings['primary_role_maps_text']) . '</textarea>';
         echo '<div class="edb-codehint"><pre>' . esc_html("Role: administrator={123456789012345678}\nGroup: 42={234567890123456789}\nPath: 81={345678901234567890}\nPath+Title: 81:eum_job_title:23={345678901234567891}\nProject: 64={456789012345678901}\nLocation: 17={567890123456789012}\nUser: wp:123={678901234567890123}\nUser: discord:111122223333444455={789012345678901234}\nEvent: 42:invited={890123456789012345}\nEvent: 42:accepted={901234567890123456}\nEvent: 42:declined={112233445566778899}") . '</pre></div>';
+        echo '</div>';
+
+        echo '<div class="edb-card"><h2>Role Matching in Other Servers</h2>';
+        echo '<label for="edb-named-role-guilds">Discord server IDs</label>';
+        echo '<textarea id="edb-named-role-guilds" name="' . esc_attr(self::OPTION_KEY) . '[secondary_named_role_guilds]" rows="4" class="large-text code">' . esc_textarea($settings['secondary_named_role_guilds']) . '</textarea>';
+        echo '<p class="description">Enter one server ID per line. The same role name patterns apply to linked users who are already members of each server. Each server uses its own Discord roles.</p>';
         echo '</div>';
 
         echo '<div class="edb-card"><h2>Manual Rules for Other Guilds</h2>';
@@ -284,7 +293,7 @@ class EDB_Plugin {
         echo '</div>';
 
         echo '<div class="edb-card edb-card--wide"><h2>Advanced Role Rules</h2>';
-        echo '<p class="description">These rules apply role IDs directly, mainly for the primary guild. They work alongside the auto-created roles.</p>';
+        echo '<p class="description">These rules apply role IDs directly, mainly for the primary guild. They work alongside roles matched by name.</p>';
         echo '<textarea name="' . esc_attr(self::OPTION_KEY) . '[role_rules_json]" rows="16" class="large-text code">' . esc_textarea($settings['role_rules_json']) . '</textarea>';
         echo '<div class="edb-codehint"><pre>' . esc_html("[\n  {\n    \"role_id\": \"987654321098765432\",\n    \"wp_role\": \"administrator\"\n  },\n  {\n    \"role_id\": \"876543210987654321\",\n    \"job_path_contains\": \"Operations\",\n    \"exclude_if_terminated\": true\n  },\n  {\n    \"role_id\": \"765432109876543210\",\n    \"terminated_only\": true\n  }\n]") . '</pre></div>';
         echo '</div>';
@@ -318,7 +327,7 @@ class EDB_Plugin {
         echo '<div class="edb-grid edb-grid--3">';
         echo $this->metric_card('Linked Accounts', (string) $summary['linked_users']);
         echo $this->metric_card('Users with Guild Cache', (string) $summary['guild_cached_users']);
-        echo $this->metric_card('Primary Guild Auto Roles', (string) $summary['auto_role_labels']);
+        echo $this->metric_card('Primary Guild Role Patterns', (string) $summary['auto_role_labels']);
         echo $this->metric_card('Role Sync Errors', (string) $summary['sync_errors']);
         echo '</div>';
         echo '<div class="edb-grid edb-grid--2">';
@@ -326,7 +335,7 @@ class EDB_Plugin {
         echo '<form method="post">';
         wp_nonce_field(self::NONCE_ACTION, 'edb_nonce');
         echo '<input type="hidden" name="edb_action" value="sync_all_roles">';
-        echo '<p><button class="button button-primary">Sync Primary Guild Roles Now</button></p>';
+        echo '<p><button class="button button-primary">Sync Discord Roles Now</button></p>';
         echo '</form>';
         echo '<form method="post">';
         wp_nonce_field(self::NONCE_ACTION, 'edb_nonce');
@@ -349,18 +358,18 @@ class EDB_Plugin {
             wp_die('Not allowed.');
         }
         echo '<div class="wrap edb-admin-shell">';
-        echo '<div class="edb-pagehead"><div><h1>ID References</h1><p>Copy the portal and Discord IDs used by Discord role maps, auto-created ID roles, event RSVP roles, and direct user mappings.</p></div>';
+        echo '<div class="edb-pagehead"><div><h1>ID References</h1><p>Copy the portal and Discord IDs used by Discord role maps, role names matched by portal ID, event RSVP roles, and direct user mappings.</p></div>';
         echo '<div class="edb-pagehead__actions"><a class="button" href="' . esc_url(admin_url('admin.php?page=edb-discord')) . '">Open Settings</a><a class="button button-primary" href="' . esc_url(admin_url('admin.php?page=edb-discord-sync')) . '">Open Role Sync</a></div></div>';
         echo '<div class="edb-card edb-card--wide"><h2>Usage Patterns</h2>';
-        echo '<div class="edb-codehint"><pre>' . esc_html("Auto-created role names:\nPath: {path-id}\nGroup: {group-id}\nProject: {project-id}\n\nEasy role map overrides:\nPath: {path-id}={discord-role-id}\nPath+Title: {path-id}:eum_job_title:{title-id}={discord-role-id}\nGroup: {group-id}={discord-role-id}\nProject: {project-id}={discord-role-id}\nLocation: {location-id}={discord-role-id}\nRole: administrator={discord-role-id}\nUser: wp:{user-id}={discord-role-id}\nUser: discord:{discord-user-id}={discord-role-id}\nEvent: {event-id}:accepted={discord-role-id}") . '</pre></div>';
+        echo '<div class="edb-codehint"><pre>' . esc_html("Existing Discord role names:\nPATH:81\nGROUP:42\nPROJECT:64\nLOCATION:17\nTITLE:23\nPATH+TITLE:81:23\nROLE:manager\n\nEasy role map overrides:\nPath: {path-id}={discord-role-id}\nPath+Title: {path-id}:eum_job_title:{title-id}={discord-role-id}\nGroup: {group-id}={discord-role-id}\nProject: {project-id}={discord-role-id}\nLocation: {location-id}={discord-role-id}\nRole: administrator={discord-role-id}\nUser: wp:{user-id}={discord-role-id}\nUser: discord:{discord-user-id}={discord-role-id}\nEvent: {event-id}:accepted={discord-role-id}") . '</pre></div>';
         echo '</div>';
         echo '<div class="edb-grid edb-grid--2">';
-        $this->render_id_reference_table('Job Path IDs', $this->id_reference_term_rows('eum_job_path', 'Path', true, true), array('ID', 'Name / Path', 'Auto Role', 'Easy Map Key'));
-        $this->render_id_reference_table('Path + Title IDs', $this->id_reference_path_title_rows(), array('Path ID', 'Path + Title', 'Title ID / Token', 'Easy Map Key'));
-        $this->render_id_reference_table('Group IDs', $this->id_reference_term_rows('eum_user_group', 'Group', false, true), array('ID', 'Name', 'Auto Role', 'Easy Map Key'));
-        $this->render_id_reference_table('Project IDs', $this->id_reference_term_rows('eum_project', 'Project', false, true), array('ID', 'Name', 'Auto Role', 'Easy Map Key'));
-        $this->render_id_reference_table('Location IDs', $this->id_reference_term_rows('eum_location', 'Location', true, false), array('ID', 'Name / Path', 'Auto Role', 'Easy Map Key'));
-        $this->render_id_reference_table('WordPress Roles', $this->id_reference_wp_role_rows(), array('ID / Slug', 'Name', 'Auto Role', 'Easy Map Key'));
+        $this->render_id_reference_table('Job Path IDs', $this->id_reference_term_rows('eum_job_path', 'Path', true), array('ID', 'Name / Path', 'Discord Role Name', 'Easy Map Key'));
+        $this->render_id_reference_table('Path + Title IDs', $this->id_reference_path_title_rows(), array('Path ID', 'Path + Title', 'Title ID / Token', 'Discord Role Names', 'Easy Map Key'));
+        $this->render_id_reference_table('Group IDs', $this->id_reference_term_rows('eum_user_group', 'Group'), array('ID', 'Name', 'Discord Role Name', 'Easy Map Key'));
+        $this->render_id_reference_table('Project IDs', $this->id_reference_term_rows('eum_project', 'Project'), array('ID', 'Name', 'Discord Role Name', 'Easy Map Key'));
+        $this->render_id_reference_table('Location IDs', $this->id_reference_term_rows('eum_location', 'Location', true), array('ID', 'Name / Path', 'Discord Role Name', 'Easy Map Key'));
+        $this->render_id_reference_table('WordPress Roles', $this->id_reference_wp_role_rows(), array('ID / Slug', 'Name', 'Discord Role Name', 'Easy Map Key'));
         $this->render_id_reference_table('Users', $this->id_reference_user_rows(), array('ID', 'User', 'Discord ID', 'Easy Map Keys'));
         $this->render_id_reference_table('Events', $this->id_reference_event_rows(), array('ID', 'Event', 'Date', 'Easy Map Keys'));
         $this->render_id_reference_table('Primary Guild Discord Roles', $this->id_reference_discord_role_rows(), array('Discord Role ID', 'Role Name', 'Easy Map Value', 'Notes'));
@@ -391,7 +400,7 @@ class EDB_Plugin {
         echo '</tbody></table></div>';
     }
 
-    protected function id_reference_term_rows($taxonomy, $label, $hierarchical = false, $has_auto_role = false) {
+    protected function id_reference_term_rows($taxonomy, $label, $hierarchical = false) {
         if (!taxonomy_exists($taxonomy)) {
             return array();
         }
@@ -412,11 +421,10 @@ class EDB_Plugin {
             }
             $term_id = (int) $term->term_id;
             $name = $hierarchical ? $this->term_full_path_label($taxonomy, $term_id) : (string) $term->name;
-            $auto_role = $has_auto_role ? $label . ': ' . $term_id : 'N/A';
             $rows[] = array(
                 (string) $term_id,
                 $name !== '' ? $name : (string) $term->name,
-                $auto_role,
+                strtoupper($label) . ':' . $term_id,
                 $label . ': {' . $term_id . '}={discord-role-id}',
             );
         }
@@ -475,6 +483,7 @@ class EDB_Plugin {
                     (string) $path_id,
                     $path_label . ' / ' . $title_label,
                     (string) $title_id . "\n" . $token,
+                    'TITLE:' . $title_id . "\n" . 'PATH+TITLE:' . $path_id . ':' . $title_id,
                     'Path+Title: ' . $path_id . ':' . $title_id . '={discord-role-id}' . "\n" . 'Path+Title: ' . $path_id . ':' . $token . '={discord-role-id}',
                 );
             }
@@ -497,7 +506,7 @@ class EDB_Plugin {
             $rows[] = array(
                 (string) $slug,
                 (string) $name,
-                'N/A',
+                'ROLE:' . (string) $slug,
                 'Role: ' . (string) $slug . '={discord-role-id}',
             );
         }
@@ -647,15 +656,7 @@ class EDB_Plugin {
         if (!empty($settings['primary_role_scheduled_now'])) {
             $labels[] = $settings['primary_role_scheduled_now'];
         }
-        if (!empty($settings['primary_role_job_path_prefix'])) {
-            $labels[] = $settings['primary_role_job_path_prefix'] . '{path id}';
-        }
-        if (!empty($settings['primary_role_group_prefix'])) {
-            $labels[] = $settings['primary_role_group_prefix'] . '{group id}';
-        }
-        if (!empty($settings['primary_role_project_prefix'])) {
-            $labels[] = $settings['primary_role_project_prefix'] . '{project id}';
-        }
+        $labels = array_merge($labels, array('PATH:{id}', 'GROUP:{id}', 'PROJECT:{id}', 'LOCATION:{id}', 'TITLE:{id}', 'PATH+TITLE:{path id}:{title id}', 'ROLE:{slug}'));
         $map_count = count($this->primary_role_map_rows());
         if ($map_count > 0) {
             $labels[] = 'Easy role maps: ' . $map_count;
@@ -1302,7 +1303,7 @@ class EDB_Plugin {
             echo '</div>';
         }
         if (!empty($report['primary']['term_ids'])) {
-            echo '<h3>Portal Term IDs Used For Auto Roles</h3><div class="edb-pilllist">';
+            echo '<h3>Portal Term IDs Used for Role Matching</h3><div class="edb-pilllist">';
             foreach ($report['primary']['term_ids'] as $label => $ids) {
                 echo '<span class="edb-pill edb-pill--soft">' . esc_html($label . ': ' . (empty($ids) ? 'none' : implode(', ', array_map('strval', $ids)))) . '</span>';
             }
@@ -1318,6 +1319,9 @@ class EDB_Plugin {
         } else {
             foreach ($report['secondary'] as $guild_report) {
                 echo '<div class="edb-tester-guild-block"><h4>' . esc_html($guild_report['guild_label']) . '</h4>';
+                if (!empty($guild_report['role_list_unavailable'])) {
+                    echo '<p class="description">Discord roles could not be listed for this server.</p>';
+                }
                 if (!empty($guild_report['matched_role_names'])) {
                     echo '<div class="edb-pilllist">';
                     foreach ($guild_report['matched_role_names'] as $role_name) {
@@ -2671,9 +2675,9 @@ class EDB_Plugin {
             $member_ready = $is_terminated
                 ? $this->guild_member_exists($settings['guild_id'], $discord_id)
                 : $this->ensure_user_in_guild($user_id, $settings['guild_id']);
-            $primary_roles_applied = $member_ready
+            $primary_roles_applied = $primary_sync_succeeded && ($member_ready
                 ? $this->apply_roles_to_member($settings['guild_id'], $discord_id, $desired, $managed_pool)
-                : $is_terminated;
+                : $is_terminated);
             if ($primary_roles_applied && $primary_sync_succeeded) {
                 update_user_meta($user_id, self::PRIMARY_ROLE_NAMES_META, $primary['labels']);
                 update_user_meta($user_id, self::PRIMARY_ROLE_IDS_META, $desired);
@@ -2681,7 +2685,7 @@ class EDB_Plugin {
                 delete_user_meta($user_id, self::PRIMARY_ROLE_SYNC_ERROR_META);
             } else {
                 $error = !$primary_sync_succeeded
-                    ? 'Discord could not create one or more managed roles.'
+                    ? 'Discord roles could not be listed. Try syncing again.'
                     : ((!$member_ready && !$is_terminated)
                         ? 'Discord could not restore server membership. The linked user must have granted the guilds.join permission.'
                         : 'Discord rejected the primary guild role update.');
@@ -2690,166 +2694,243 @@ class EDB_Plugin {
             }
         }
 
-        $secondary_rules = json_decode($settings['secondary_guild_rules_json'], true);
-        if (is_array($secondary_rules)) {
-            $by_guild = array();
-            foreach ($secondary_rules as $rule) {
-                if (empty($rule['guild_id']) || empty($rule['role_id'])) {
+        foreach ($this->secondary_role_targets($settings) as $guild_id => $target) {
+            $rules = $target['rules'];
+            $managed = $this->rule_role_ids($rules);
+            $desired = !$is_terminated && $rules ? $this->get_rule_matches($rules, $user_id) : array();
+            if ($target['match_names']) {
+                $named_roles = $this->named_guild_roles($guild_id, $settings, false);
+                if ($named_roles === null) {
+                    $sync_succeeded = false;
                     continue;
                 }
-                $by_guild[$rule['guild_id']][] = $rule;
+                $managed = array_merge($managed, $this->named_role_ids($named_roles));
+                $matches = $this->match_named_roles_for_user($user_id, $named_roles, $is_terminated);
+                $desired = array_merge($desired, array_map('strval', array_keys($matches)));
             }
-            foreach ($by_guild as $guild_id => $rules) {
-                $desired = $is_terminated ? array() : $this->get_rule_matches($rules, $user_id);
-                $managed = array();
-                foreach ($rules as $rule) {
-                    $managed[] = (string) $rule['role_id'];
+
+            if (empty($managed)) {
+                continue;
+            }
+            if (!$rules) {
+                $member = $this->get_guild_member($guild_id, $discord_id, $status);
+                if ($status === 404) {
+                    continue;
                 }
-                $member_ready = $is_terminated
-                    ? $this->guild_member_exists($guild_id, $discord_id)
-                    : $this->ensure_user_in_guild($user_id, $guild_id);
-                if ($member_ready && !$this->apply_roles_to_member($guild_id, $discord_id, $desired, array_values(array_unique(array_filter($managed))))) {
-                    $sync_succeeded = false;
-                } elseif (!$member_ready && !$is_terminated) {
+                if (!isset($member['roles']) || !is_array($member['roles'])
+                    || !$this->apply_roles_to_member_snapshot($guild_id, $discord_id, $member['roles'], $desired, $managed)) {
                     $sync_succeeded = false;
                 }
+                continue;
+            }
+
+            $member_ready = $is_terminated
+                ? $this->guild_member_exists($guild_id, $discord_id)
+                : $this->ensure_user_in_guild($user_id, $guild_id);
+            if ($member_ready && !$this->apply_roles_to_member($guild_id, $discord_id, $desired, $managed)) {
+                $sync_succeeded = false;
+            } elseif (!$member_ready && !$is_terminated) {
+                $sync_succeeded = false;
             }
         }
         return $sync_succeeded;
     }
 
+    protected function secondary_named_role_guild_ids($raw, $primary_guild_id) {
+        $ids = preg_split('/[\s,]+/', is_string($raw) ? $raw : '', -1, PREG_SPLIT_NO_EMPTY);
+        return array_values(array_unique(array_filter($ids, static function($id) use ($primary_guild_id) {
+            return $id !== (string) $primary_guild_id && preg_match('/^[1-9][0-9]{4,19}\z/', $id) === 1;
+        })));
+    }
+
+    protected function secondary_role_targets($settings) {
+        $targets = array();
+        foreach ($this->secondary_named_role_guild_ids($settings['secondary_named_role_guilds'], $settings['guild_id']) as $guild_id) {
+            $targets[$guild_id] = array('match_names' => true, 'rules' => array());
+        }
+        $rules = json_decode($settings['secondary_guild_rules_json'], true);
+        foreach (is_array($rules) ? $rules : array() as $rule) {
+            if (!is_array($rule) || empty($rule['guild_id']) || empty($rule['role_id'])) {
+                continue;
+            }
+            $guild_id = (string) $rule['guild_id'];
+            if (!isset($targets[$guild_id])) {
+                $targets[$guild_id] = array('match_names' => false, 'rules' => array());
+            }
+            $targets[$guild_id]['rules'][] = $rule;
+        }
+        return $targets;
+    }
+
     protected function desired_primary_guild_roles($user_id) {
         $settings = $this->settings();
         $guild_id = (string) $settings['guild_id'];
-        $desired = array();
-        $managed = array();
-        $labels = array();
-        $role_setup_succeeded = true;
-        if (empty($guild_id)) {
-            return array('desired' => array(), 'managed_pool' => array(), 'labels' => array(), 'sync_succeeded' => true);
+        $named_roles = $guild_id !== '' ? $this->named_guild_roles($guild_id, $settings, true) : array();
+        if ($guild_id === '' || $named_roles === null) {
+            return array(
+                'desired' => array(),
+                'managed_pool' => array(),
+                'labels' => array(),
+                'sync_succeeded' => $named_roles !== null,
+            );
         }
 
         $is_terminated = $this->user_employment_status($user_id) === 'terminated';
-
-        if (!empty($settings['auto_create_primary_roles'])) {
-            $role_names = array();
-            $desired_role_names = array();
-            $add_role_name = function($role_name, $should_apply = false) use (&$role_names, &$desired_role_names, &$labels) {
-                $role_name = trim((string) $role_name);
-                if ($role_name === '') {
-                    return;
-                }
-                $role_names[] = $role_name;
-                if ($should_apply) {
-                    $desired_role_names[] = $role_name;
-                    $labels[] = $role_name;
-                }
-            };
-
-            $add_role_name(isset($settings['primary_role_community']) ? $settings['primary_role_community'] : 'Community', false);
-            $add_role_name(isset($settings['primary_role_alumni']) ? $settings['primary_role_alumni'] : 'JAS Enterprises Alumni', $is_terminated);
-
-            if (!$is_terminated) {
-                $add_role_name(isset($settings['primary_role_authenticated']) ? $settings['primary_role_authenticated'] : 'Authenticated Portal User', true);
-                $add_role_name(isset($settings['primary_role_clocked_in']) ? $settings['primary_role_clocked_in'] : 'Clocked In', $this->user_is_currently_clocked_in($user_id));
-                $add_role_name(isset($settings['primary_role_scheduled_now']) ? $settings['primary_role_scheduled_now'] : 'Scheduled Now', $this->user_is_scheduled_now($user_id));
-                foreach ($this->user_taxonomy_id_role_names($user_id, 'eum_job_path', isset($settings['primary_role_job_path_prefix']) ? $settings['primary_role_job_path_prefix'] : 'Path: ', true) as $role_name) {
-                    $add_role_name($role_name, true);
-                }
-                foreach ($this->user_taxonomy_id_role_names($user_id, 'eum_user_group', isset($settings['primary_role_group_prefix']) ? $settings['primary_role_group_prefix'] : 'Group: ', false) as $role_name) {
-                    $add_role_name($role_name, true);
-                }
-                foreach ($this->user_taxonomy_id_role_names($user_id, 'eum_project', isset($settings['primary_role_project_prefix']) ? $settings['primary_role_project_prefix'] : 'Project: ', false) as $role_name) {
-                    $add_role_name($role_name, true);
-                }
-            }
-
-            foreach (array_unique(array_filter($role_names)) as $role_name) {
-                $role_id = $this->ensure_guild_role($guild_id, $role_name);
-                if ($role_id) {
-                    $managed[] = $role_id;
-                    if (in_array($role_name, $desired_role_names, true)) {
-                        $desired[] = $role_id;
-                    }
-                } else {
-                    $role_setup_succeeded = false;
-                }
-            }
-        } elseif ($is_terminated && !empty($settings['primary_role_alumni'])) {
-            $alumni_role_id = $this->find_guild_role_id($guild_id, $settings['primary_role_alumni']);
-            if ($alumni_role_id !== '') {
-                $desired[] = $alumni_role_id;
-                $managed[] = $alumni_role_id;
-                $labels[] = $settings['primary_role_alumni'];
-            }
-        } elseif (!$is_terminated) {
-            foreach ($this->user_taxonomy_id_role_names($user_id, 'eum_user_group', '', false) as $role_name) {
-                $role_id = $this->find_guild_role_id($guild_id, $role_name);
-                if ($role_id !== '') {
-                    $desired[] = $role_id;
-                    $managed[] = $role_id;
-                    $labels[] = $role_name;
-                }
-            }
-        }
-        $managed = array_merge($managed, $this->primary_managed_role_ids($guild_id, $settings));
+        $matches = $this->match_named_roles_for_user($user_id, $named_roles, $is_terminated);
 
         $mapped = $this->primary_mapped_roles_for_user($user_id, false);
-        if ($is_terminated) {
-            $mapped['desired'] = array();
-            $mapped['labels'] = array();
-        }
-        $desired = array_merge($desired, $mapped['desired']);
-        $managed = array_merge($managed, $mapped['managed_pool']);
-        $labels = array_merge($labels, $mapped['labels']);
-
-        $labels = array_values(array_unique(array_filter($labels)));
+        $mapped_desired = $is_terminated ? array() : $mapped['desired'];
+        $mapped_labels = $is_terminated ? array() : $mapped['labels'];
+        $named_ids = array_map('strval', array_keys($matches));
+        $managed_ids = $this->named_role_ids($named_roles);
         return array(
-            'desired' => array_values(array_unique(array_filter($desired))),
-            'managed_pool' => array_values(array_unique(array_filter($managed))),
-            'labels' => $labels,
-            'sync_succeeded' => $role_setup_succeeded,
+            'desired' => array_values(array_unique(array_merge($named_ids, $mapped_desired))),
+            'managed_pool' => array_values(array_unique(array_merge($managed_ids, $mapped['managed_pool']))),
+            'labels' => array_values(array_unique(array_merge(array_values($matches), $mapped_labels))),
+            'sync_succeeded' => true,
         );
     }
 
-    protected function primary_managed_role_ids($guild_id, $settings) {
-        $managed = array();
-        $exact_names = array(
-            isset($settings['primary_role_authenticated']) ? $settings['primary_role_authenticated'] : '',
-            isset($settings['primary_role_community']) ? $settings['primary_role_community'] : '',
-            isset($settings['primary_role_alumni']) ? $settings['primary_role_alumni'] : '',
-            isset($settings['primary_role_clocked_in']) ? $settings['primary_role_clocked_in'] : '',
-            isset($settings['primary_role_scheduled_now']) ? $settings['primary_role_scheduled_now'] : '',
-            'Discord Connected',
-            'Discord Not Connected',
-        );
-        $exact_names = array_values(array_unique(array_filter(array_map('trim', array_map('strval', $exact_names)))));
-        $prefixes = array(
-            isset($settings['primary_role_job_path_prefix']) ? $settings['primary_role_job_path_prefix'] : '',
-            isset($settings['primary_role_group_prefix']) ? $settings['primary_role_group_prefix'] : '',
-            isset($settings['primary_role_project_prefix']) ? $settings['primary_role_project_prefix'] : '',
-        );
-        $prefixes = array_values(array_filter(array_map('strval', $prefixes), function($prefix) {
-            return $prefix !== '';
-        }));
+    protected function match_named_roles_for_user($user_id, $named_roles, $is_terminated) {
+        if ($is_terminated) {
+            return $named_roles['alumni'] ?? array();
+        }
+        if (empty($named_roles)) {
+            return array();
+        }
 
-        foreach ($this->get_guild_roles($guild_id) as $role) {
-            if (empty($role['id']) || !isset($role['name'])) {
-                continue;
-            }
-            $name = (string) $role['name'];
-            if (in_array($name, $exact_names, true)) {
-                $managed[] = (string) $role['id'];
-                continue;
-            }
-            foreach ($prefixes as $prefix) {
-                if ($prefix !== '' && strpos($name, $prefix) === 0) {
-                    $managed[] = (string) $role['id'];
-                    break;
+        $matches = array();
+        foreach ($this->named_role_keys_for_user($user_id, $named_roles) as $key) {
+            $matches += $named_roles[$key] ?? array();
+        }
+        return $matches;
+    }
+
+    protected function named_role_keys_for_user($user_id, $named_roles) {
+        $keys = array('authenticated');
+        if (isset($named_roles['clocked_in']) && $this->user_is_currently_clocked_in($user_id)) {
+            $keys[] = 'clocked_in';
+        }
+        if (isset($named_roles['scheduled_now']) && $this->user_is_scheduled_now($user_id)) {
+            $keys[] = 'scheduled_now';
+        }
+        foreach ($this->user_taxonomy_term_ids($user_id, 'eum_job_path', true) as $term_id) {
+            $keys[] = 'path:' . $term_id;
+        }
+        foreach ($this->user_taxonomy_term_ids($user_id, 'eum_user_group') as $term_id) {
+            $keys[] = 'group:' . $term_id;
+            if (isset($named_roles['discord-connected']) || isset($named_roles['discord-not-connected'])) {
+                $term = get_term($term_id, 'eum_user_group');
+                if ($term && !is_wp_error($term) && in_array($term->slug, array('discord-connected', 'discord-not-connected'), true)) {
+                    $keys[] = $term->slug;
                 }
             }
         }
-        return array_values(array_unique(array_filter($managed)));
+        foreach ($this->user_taxonomy_term_ids($user_id, 'eum_project') as $term_id) {
+            $keys[] = 'project:' . $term_id;
+        }
+        foreach ($this->user_taxonomy_term_ids($user_id, 'eum_location', true) as $term_id) {
+            $keys[] = 'location:' . $term_id;
+        }
+
+        $user = get_userdata($user_id);
+        if ($user) {
+            foreach ((array) $user->roles as $role) {
+                $keys[] = 'role:' . strtolower((string) $role);
+            }
+        }
+        $title_id = $this->user_job_title_id($user_id);
+        if ($title_id > 0) {
+            $keys[] = 'title:' . $title_id;
+            foreach ($this->user_taxonomy_term_ids($user_id, 'eum_job_path') as $path_id) {
+                $keys[] = 'path+title:' . $path_id . ':' . $title_id;
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Index roles already in Discord by the portal conditions they represent.
+     * An unavailable role list is distinct from a guild with no matching names.
+     */
+    protected function named_guild_roles($guild_id, $settings, $primary) {
+        $cache_key = ($primary ? 'primary:' : 'secondary:') . $guild_id;
+        if (array_key_exists($cache_key, $this->named_role_cache)) {
+            return $this->named_role_cache[$cache_key];
+        }
+        $roles = $this->get_guild_roles($guild_id);
+        if (empty($roles)) {
+            $this->named_role_cache[$cache_key] = null;
+            return null;
+        }
+
+        $exact_names = $primary ? array(
+            'authenticated' => $settings['primary_role_authenticated'],
+            'community' => $settings['primary_role_community'],
+            'alumni' => $settings['primary_role_alumni'],
+            'clocked_in' => $settings['primary_role_clocked_in'],
+            'scheduled_now' => $settings['primary_role_scheduled_now'],
+            'discord-connected' => 'Discord Connected',
+            'discord-not-connected' => 'Discord Not Connected',
+        ) : array();
+        $exact_names = array_map(static function($name) {
+            return strtolower(trim((string) $name));
+        }, $exact_names);
+        $legacy_prefixes = array(
+            'path' => $settings['primary_role_job_path_prefix'],
+            'group' => $settings['primary_role_group_prefix'],
+            'project' => $settings['primary_role_project_prefix'],
+        );
+
+        $named_roles = array();
+        foreach ($roles as $role) {
+            if (empty($role['id']) || empty($role['name']) || !empty($role['managed']) || (string) $role['id'] === (string) $guild_id) {
+                continue;
+            }
+            $name = trim((string) $role['name']);
+            $keys = array_keys($exact_names, strtolower($name), true);
+            if (empty($keys)) {
+                $key = $this->primary_id_role_key($name, $legacy_prefixes);
+                if ($key !== '') {
+                    $keys[] = $key;
+                }
+            }
+            foreach ($keys as $key) {
+                $named_roles[$key][(string) $role['id']] = $name;
+            }
+        }
+        $this->named_role_cache[$cache_key] = $named_roles;
+        return $named_roles;
+    }
+
+    protected function primary_id_role_key($name, $legacy_prefixes) {
+        if (preg_match('/^(path|group|project|location|title)\s*:\s*(?:\{([1-9][0-9]*)\}|([1-9][0-9]*))\z/i', $name, $match)) {
+            return strtolower($match[1]) . ':' . ($match[2] !== '' ? $match[2] : $match[3]);
+        }
+        if (preg_match('/^role\s*:\s*([a-z0-9_-]+)\z/i', $name, $match)) {
+            return 'role:' . strtolower($match[1]);
+        }
+        if (preg_match('/^path\s*\+\s*title\s*:\s*([1-9][0-9]*)\s*:\s*([1-9][0-9]*)\z/i', $name, $match)) {
+            return 'path+title:' . $match[1] . ':' . $match[2];
+        }
+
+        foreach ($legacy_prefixes as $type => $prefix) {
+            $prefix = trim((string) $prefix);
+            if ($prefix !== '' && preg_match('/^' . preg_quote($prefix, '/') . '\s*(?:\{([1-9][0-9]*)\}|([1-9][0-9]*))\z/i', $name, $match)) {
+                return $type . ':' . ($match[1] !== '' ? $match[1] : $match[2]);
+            }
+        }
+
+        return '';
+    }
+
+    protected function named_role_ids($named_roles) {
+        $roles = array();
+        foreach ($named_roles as $matches) {
+            $roles += $matches;
+        }
+        return array_map('strval', array_keys($roles));
     }
 
     protected function primary_mapped_roles_for_user($user_id, $direct_only = false) {
@@ -3277,63 +3358,20 @@ class EDB_Plugin {
         return array_values(array_filter(array_map('intval', (array) $value)));
     }
 
-    protected function find_guild_role_id($guild_id, $role_name) {
-        $role_name = trim((string) $role_name);
-        if ($role_name === '') {
-            return '';
-        }
-        $candidates = $this->role_name_lookup_candidates($role_name);
-        $roles = $this->get_guild_roles($guild_id);
-        foreach ($roles as $role) {
-            if (isset($role['name']) && in_array((string) $role['name'], $candidates, true)) {
-                return (string) $role['id'];
-            }
-        }
-        return '';
-    }
-
-    protected function role_name_lookup_candidates($role_name) {
-        $role_name = trim((string) $role_name);
-        $candidates = array($role_name);
-        if (preg_match('/^(.+?:)\s*([0-9]+)$/', $role_name, $matches)) {
-            $prefix = rtrim((string) $matches[1]);
-            $id = (string) $matches[2];
-            $candidates[] = $prefix . ' {' . $id . '}';
-            $candidates[] = $prefix . '{' . $id . '}';
-        }
-        return array_values(array_unique(array_filter($candidates)));
-    }
-
-    protected function ensure_guild_role($guild_id, $role_name) {
-        $existing = $this->find_guild_role_id($guild_id, $role_name);
-        if ($existing !== '') {
-            return $existing;
-        }
-        $created = $this->discord_api('POST', '/guilds/' . $guild_id . '/roles', array(
-            'name' => $role_name,
-            'mentionable' => false,
-            'hoist' => false,
-        ), true);
-        if (!empty($created['body']['id'])) {
-            unset($this->role_cache[$guild_id]);
-            return (string) $created['body']['id'];
-        }
-        return '';
-    }
-
     protected function get_guild_roles($guild_id) {
         if (isset($this->role_cache[$guild_id])) {
             return $this->role_cache[$guild_id];
         }
         $resp = $this->discord_api('GET', '/guilds/' . $guild_id . '/roles', null, true);
-        $roles = is_array($resp['body']) ? $resp['body'] : array();
+        $roles = (int) $resp['code'] === 200 && is_array($resp['body']) ? $resp['body'] : array();
         $this->role_cache[$guild_id] = $roles;
         return $roles;
     }
 
-    protected function get_guild_member($guild_id, $discord_id) {
+    protected function get_guild_member($guild_id, $discord_id, &$status = null) {
         $resp = $this->discord_api('GET', '/guilds/' . $guild_id . '/members/' . $discord_id, null, true);
-        return ($resp['code'] === 200 && is_array($resp['body'])) ? $resp['body'] : array();
+        $status = (int) $resp['code'];
+        return ($status === 200 && is_array($resp['body'])) ? $resp['body'] : array();
     }
 
     protected function get_guild_members($guild_id, $page_limit = 20) {
@@ -3369,18 +3407,18 @@ class EDB_Plugin {
     protected function sync_primary_guild_community_roles() {
         $settings = $this->settings();
         $guild_id = isset($settings['guild_id']) ? (string) $settings['guild_id'] : '';
-        $role_name = isset($settings['primary_role_community']) ? trim((string) $settings['primary_role_community']) : 'Community';
-        if ($guild_id === '' || $role_name === '' || empty($settings['auto_create_primary_roles'])) {
+        if ($guild_id === '' || trim((string) $settings['primary_role_community']) === '') {
             return 0;
         }
-        $community_role_id = $this->ensure_guild_role($guild_id, $role_name);
-        if ($community_role_id === '') {
+        $named_roles = $this->named_guild_roles($guild_id, $settings, true);
+        $community_roles = array_map('strval', array_keys($named_roles['community'] ?? array()));
+        if (empty($community_roles)) {
             return 0;
         }
         $primary_rules = json_decode(isset($settings['role_rules_json']) ? $settings['role_rules_json'] : '[]', true);
         $primary_rules = is_array($primary_rules) ? $primary_rules : array();
         $managed_pool = array_values(array_unique(array_filter(array_merge(
-            $this->primary_managed_role_ids($guild_id, $settings),
+            $this->named_role_ids($named_roles),
             $this->primary_role_map_role_ids(),
             $this->rule_role_ids($primary_rules)
         ))));
@@ -3401,17 +3439,13 @@ class EDB_Plugin {
                 continue;
             }
             $roles = isset($member['roles']) && is_array($member['roles']) ? array_map('strval', $member['roles']) : array();
-            $has_role = in_array($community_role_id, $roles, true);
-            $should_have_role = empty($linked_discord_ids[$discord_id]);
-            if ($should_have_role) {
-                $current_portal_roles = array_values(array_intersect($roles, $managed_pool));
-                $expected_portal_roles = array($community_role_id);
-                sort($current_portal_roles);
-                sort($expected_portal_roles);
-                if ($current_portal_roles !== $expected_portal_roles && $this->apply_roles_to_member_snapshot($guild_id, $discord_id, $roles, $expected_portal_roles, $managed_pool)) {
-                    $changed++;
-                }
-            } elseif (!$should_have_role && $has_role && $this->remove_member_role($guild_id, $discord_id, $community_role_id)) {
+            $unlinked = empty($linked_discord_ids[$discord_id]);
+            $managed = $unlinked ? $managed_pool : $community_roles;
+            $expected = $unlinked ? $community_roles : array();
+            $current = array_values(array_intersect($roles, $managed));
+            sort($current);
+            sort($expected);
+            if ($current !== $expected && $this->apply_roles_to_member_snapshot($guild_id, $discord_id, $roles, $expected, $managed)) {
                 $changed++;
             }
         }
@@ -3838,25 +3872,16 @@ class EDB_Plugin {
 
         $primary_auto = $this->desired_primary_guild_roles($user_id);
         $primary_rules = json_decode($settings['role_rules_json'], true);
-        $secondary_rules = json_decode($settings['secondary_guild_rules_json'], true);
-        $secondary_by_guild = array();
-        if (is_array($secondary_rules)) {
-            foreach ($secondary_rules as $rule) {
-                if (!is_array($rule) || empty($rule['guild_id'])) {
-                    continue;
-                }
-                $gid = (string) $rule['guild_id'];
-                if ($resolved_target_guild_id !== '' && $gid !== $resolved_target_guild_id) {
-                    continue;
-                }
-                $secondary_by_guild[$gid][] = $rule;
-            }
-        }
         $known_guilds = $this->known_guild_options();
         $secondary_reports = array();
-        foreach ($secondary_by_guild as $guild_id => $rules) {
-            $rows = $this->inspect_rule_set($rules, $user_id, $guild_id);
-            $matched_role_names = array();
+        $is_terminated = $this->user_employment_status($user_id) === 'terminated';
+        foreach ($this->secondary_role_targets($settings) as $guild_id => $target) {
+            if ($target_guild_id !== '' && (string) $guild_id !== $resolved_target_guild_id) {
+                continue;
+            }
+            $rows = $this->inspect_rule_set($target['rules'], $user_id, $guild_id);
+            $named_roles = $target['match_names'] ? $this->named_guild_roles($guild_id, $settings, false) : array();
+            $matched_role_names = array_values($this->match_named_roles_for_user($user_id, $named_roles ?? array(), $is_terminated));
             foreach ($rows as $row) {
                 if (!empty($row['matched'])) {
                     $matched_role_names[] = $row['role_name'] !== '' ? $row['role_name'] : ('Role ' . $row['role_id']);
@@ -3866,6 +3891,7 @@ class EDB_Plugin {
                 'guild_id' => $guild_id,
                 'guild_label' => isset($known_guilds[$guild_id]) ? $known_guilds[$guild_id] : ('Guild ' . $guild_id),
                 'matched_role_names' => array_values(array_unique(array_filter($matched_role_names))),
+                'role_list_unavailable' => $named_roles === null,
                 'rules' => $rows,
             );
         }
@@ -3903,6 +3929,8 @@ class EDB_Plugin {
                     'Path' => $this->user_taxonomy_term_ids($user_id, 'eum_job_path', true),
                     'Group' => $this->user_taxonomy_term_ids($user_id, 'eum_user_group', false),
                     'Project' => $this->user_taxonomy_term_ids($user_id, 'eum_project', false),
+                    'Location' => $this->user_taxonomy_term_ids($user_id, 'eum_location', true),
+                    'Title' => array_filter(array($this->user_job_title_id($user_id))),
                 ),
                 'easy_maps' => $this->inspect_primary_role_maps($user_id, (string) $settings['guild_id']),
                 'rules' => $this->inspect_rule_set(is_array($primary_rules) ? $primary_rules : array(), $user_id, (string) $settings['guild_id']),
@@ -3923,6 +3951,11 @@ class EDB_Plugin {
                     continue;
                 }
                 $guilds[(string) $guild['id']] = trim(((string) ($guild['name'] ?? 'Guild')) . ' (' . (string) $guild['id'] . ')');
+            }
+        }
+        foreach ($this->secondary_named_role_guild_ids($settings['secondary_named_role_guilds'], $settings['guild_id']) as $guild_id) {
+            if (!isset($guilds[$guild_id])) {
+                $guilds[$guild_id] = 'Discord server (' . $guild_id . ')';
             }
         }
         asort($guilds);
@@ -4066,6 +4099,11 @@ class EDB_Plugin {
             'callback' => array($this, 'rest_restore_member_command'),
             'permission_callback' => '__return_true',
         ));
+        register_rest_route('edb/v1', '/add-member-command', array(
+            'methods' => 'POST',
+            'callback' => array($this, 'rest_add_member_command'),
+            'permission_callback' => '__return_true',
+        ));
         register_rest_route('edb/v1', '/discord-permissions-command', array(
             'methods' => 'POST',
             'callback' => array($this, 'rest_discord_permissions_command'),
@@ -4193,6 +4231,14 @@ class EDB_Plugin {
     }
 
     public function rest_restore_member_command($request) {
+        return $this->rest_member_join_command($request, false);
+    }
+
+    public function rest_add_member_command($request) {
+        return $this->rest_member_join_command($request, true);
+    }
+
+    protected function rest_member_join_command($request, $explicit_server) {
         $secret = $request->get_header('x-edb-secret');
         if (!$secret || !hash_equals((string)get_option(self::RESET_SECRET_OPTION), (string)$secret)) {
             return new WP_REST_Response(array('ok' => false, 'message' => 'Unauthorized'), 401);
@@ -4201,47 +4247,70 @@ class EDB_Plugin {
         $actor_user_id = $this->find_user_by_discord_id_only($actor_discord_id);
         if (!$actor_user_id) return new WP_REST_Response(array('ok' => false, 'message' => 'Your Discord account is not linked to a portal user.'), 404);
 
+        $can_manage_servers = user_can($actor_user_id, 'manage_options')
+            || (class_exists('EUM_Access') && EUM_Access::is_it_or_hr((int) $actor_user_id));
+        if ($explicit_server && !$can_manage_servers) {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'Only portal admins, HR, and IT can add a member by server ID.'), 403);
+        }
+        $settings = $this->settings();
+        $server_id = $explicit_server ? $request->get_param('server_id') : $settings['guild_id'];
+        if ($explicit_server && (!is_string($server_id) || preg_match('/^[1-9][0-9]{4,19}\z/', trim($server_id)) !== 1)) {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'Enter the numeric Discord server ID.'), 400);
+        }
+        $server_id = trim((string) $server_id);
+        if ($server_id === '') {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'The primary Discord server is not configured.'), 503);
+        }
+
         $target_discord_id = sanitize_text_field((string)$request->get_param('target_discord_user_id'));
         $target_reference = sanitize_text_field((string)$request->get_param('target'));
+        if ($explicit_server && $target_discord_id !== '' && $target_reference !== '') {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'Choose either a Discord user or a target reference.'), 400);
+        }
         if ($target_discord_id !== '') {
             $target_user_id = $this->find_user_by_discord_id_only($target_discord_id);
         } elseif ($target_reference !== '') {
             $target_user_id = (int)$this->resolve_portal_user_reference($target_reference, '');
         } else {
+            if ($explicit_server) {
+                return new WP_REST_Response(array('ok' => false, 'message' => 'Choose a user or enter their Discord user ID or portal reference.'), 400);
+            }
             $target_user_id = (int)$actor_user_id;
         }
         if (!$target_user_id || !get_userdata($target_user_id)) {
             return new WP_REST_Response(array('ok' => false, 'message' => 'No linked portal account was found for that Discord user.'), 404);
         }
-        if ((int)$actor_user_id !== (int)$target_user_id && !$this->can_restore_discord_member_for($actor_user_id, $target_user_id)) {
+        if (!$can_manage_servers && (int)$actor_user_id !== (int)$target_user_id && !$this->can_restore_discord_member_for($actor_user_id, $target_user_id)) {
             return new WP_REST_Response(array('ok' => false, 'message' => 'You can only restore members in your management scope.'), 403);
         }
-        if ($this->user_employment_status($target_user_id) === 'terminated'
-            && !user_can($actor_user_id, 'manage_options')
-            && !(class_exists('EUM_Access') && EUM_Access::is_it_or_hr((int)$actor_user_id))) {
+        if ($this->user_employment_status($target_user_id) === 'terminated' && !$can_manage_servers) {
             return new WP_REST_Response(array('ok' => false, 'message' => 'Only HR or IT can manually restore a terminated user to Discord.'), 403);
         }
         $discord_id = trim((string)get_user_meta($target_user_id, 'edb_discord_user_id', true));
         if ($discord_id === '') return new WP_REST_Response(array('ok' => false, 'message' => 'That portal account is not linked to Discord.'), 404);
-        $settings = $this->settings();
-        if (empty($settings['guild_id'])) return new WP_REST_Response(array('ok' => false, 'message' => 'The primary Discord server is not configured.'), 503);
         if (!$this->user_has_guild_join_scope($target_user_id)) {
             return new WP_REST_Response(array(
                 'ok' => false,
                 'message' => 'That user must open their Discord Account page in the portal, choose Grant server restore permission, and approve guilds.join before they can be restored.',
             ), 409);
         }
-        if (!$this->force_join_primary_guild($target_user_id)) {
+        if (!$this->force_join_guild($target_user_id, $server_id)) {
             return new WP_REST_Response(array('ok' => false, 'message' => 'Discord could not add that account even though server-restore permission is recorded. Check the bot and server configuration.'), 502);
         }
         $this->safe_run_single_user_sync($target_user_id);
-        $this->log_configured_activity_message($this->format_activity_message('discord_member_restore', array(
-            'summary' => 'A Discord member was directly restored to the primary server.',
+        $this->log_configured_activity_message($this->format_activity_message($explicit_server ? 'discord_member_add' : 'discord_member_restore', array(
+            'summary' => $explicit_server ? 'A linked member was added to a Discord server.' : 'A Discord member was directly restored to the primary server.',
             'user_id' => $target_user_id,
             'actor_user_id' => $actor_user_id,
+            'details' => array('server_id' => $server_id),
         )));
         $target = get_userdata($target_user_id);
-        return new WP_REST_Response(array('ok' => true, 'message' => ($target ? ($target->display_name ?: $target->user_login) : 'The user') . ' was added back to the primary Discord server.'));
+        $target_name = $target ? ($target->display_name ?: $target->user_login) : 'The user';
+        return new WP_REST_Response(array(
+            'ok' => true,
+            'server_id' => $server_id,
+            'message' => $target_name . ($explicit_server ? ' is a member of Discord server ' . $server_id . '.' : ' was added back to the primary Discord server.'),
+        ));
     }
 
     public function rest_discord_permissions_command($request) {
