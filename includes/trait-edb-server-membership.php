@@ -4,8 +4,9 @@ if (!defined('ABSPATH')) {
 }
 
 trait EDB_Server_Membership {
-    protected function parse_server_membership_rules($text) {
+    protected function parse_server_membership_rules($text, &$parsed_lines = null) {
         $rules = array();
+        $parsed_lines = array();
         foreach (preg_split('/\R/', (string) $text) as $index => $line) {
             $line = trim($line);
             if ($line === '' || strpos($line, '#') === 0) {
@@ -26,8 +27,135 @@ trait EDB_Server_Membership {
                 }
             }
             $rules[$match[1]][] = $conditions;
+            $parsed_lines[$index] = array('server_id' => $match[1], 'conditions' => $conditions);
         }
         return $rules;
+    }
+
+    protected function can_manage_discord_servers($user_id) {
+        return $user_id && (user_can($user_id, 'manage_options')
+            || (class_exists('EUM_Access') && EUM_Access::is_it_or_hr((int) $user_id)));
+    }
+
+    protected function server_membership_rule_description($server_id, $conditions) {
+        $tokens = array();
+        foreach ($conditions as list($type, $value)) {
+            $tokens[] = strtoupper($type) . ':' . $value;
+        }
+        $tokens = array_unique($tokens);
+        sort($tokens, SORT_STRING);
+        $text = implode(' & ', $tokens);
+        return array('id' => substr(hash('sha256', $server_id . ' = ' . $text), 0, 12), 'conditions' => $text);
+    }
+
+    public function rest_server_membership_rules_command($request) {
+        $secret = (string) $request->get_header('x-edb-secret');
+        $expected = (string) get_option(self::RESET_SECRET_OPTION);
+        if ($secret === '' || $expected === '' || !hash_equals($expected, $secret)) {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'Unauthorized.'), 401);
+        }
+        $actor_id = $request->get_param('discord_user_id');
+        $user_id = is_string($actor_id) ? $this->find_user_by_discord_id_only($actor_id) : 0;
+        if (!$this->can_manage_discord_servers($user_id)) {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'Link a portal administrator, HR, or IT account to manage server rules.'), 403);
+        }
+
+        $action = $request->get_param('action');
+        $server_id = $request->get_param('server_id');
+        if (!in_array($action, array('list', 'add', 'remove'), true) || !is_string($server_id) || !preg_match('/^[1-9][0-9]{4,19}\z/', $server_id)) {
+            return new WP_REST_Response(array('ok' => false, 'message' => 'Enter a numeric Discord server ID and choose list, add, or remove.'), 400);
+        }
+
+        $rule_id = '';
+        $rule_text = '';
+        if ($action !== 'list') {
+            $rule_id = $request->get_param('rule_id') ?? '';
+            $conditions = array();
+            foreach (array('group_id' => 'GROUP', 'path_id' => 'PATH') as $key => $type) {
+                $id = $request->get_param($key) ?? '';
+                if ($id === '') continue;
+                if (!is_string($id) || !preg_match('/^[1-9][0-9]*\z/', $id)) {
+                    return new WP_REST_Response(array('ok' => false, 'message' => 'Group and job path IDs must be positive integers.'), 400);
+                }
+                $conditions[] = $type . ':' . $id;
+            }
+            $extra = $request->get_param('conditions') ?? '';
+            if (!is_string($extra) || strlen($extra) > 500 || preg_match('/\R/', $extra)) {
+                return new WP_REST_Response(array('ok' => false, 'message' => 'Enter one line of conditions, up to 500 characters.'), 400);
+            }
+            if (trim($extra) !== '') $conditions[] = trim($extra);
+            if ($rule_id !== '') {
+                if ($action !== 'remove' || $conditions || !is_string($rule_id) || !preg_match('/^[a-f0-9]{12}\z/i', $rule_id)) {
+                    return new WP_REST_Response(array('ok' => false, 'message' => 'To remove a rule, enter its listed rule ID or its conditions.'), 400);
+                }
+                $rule_id = strtolower($rule_id);
+            } else {
+                $parsed = $this->parse_server_membership_rules($server_id . ' = ' . implode(' & ', $conditions));
+                if (is_wp_error($parsed)) {
+                    return new WP_REST_Response(array('ok' => false, 'message' => 'Enter a group ID, job path ID, or conditions such as PATH:81 & GROUP:42.'), 400);
+                }
+                $terms = array('group' => 'eum_user_group', 'path' => 'eum_job_path', 'location' => 'eum_location', 'project' => 'eum_project');
+                if ($action === 'add') {
+                    foreach ($parsed[$server_id][0] as list($type, $value)) {
+                        if (!isset($terms[$type])) continue;
+                        $term = get_term((int) $value, $terms[$type]);
+                        if (!$term || is_wp_error($term) || (string) $term->term_id !== $value) {
+                            return new WP_REST_Response(array('ok' => false, 'message' => 'No portal ' . $type . ' with ID ' . $value . ' was found.'), 400);
+                        }
+                    }
+                }
+                $rule = $this->server_membership_rule_description($server_id, $parsed[$server_id][0]);
+                $rule_id = $rule['id'];
+                $rule_text = $rule['conditions'];
+            }
+        }
+
+        $read_or_update = function() use ($action, $server_id, $rule_id, $rule_text) {
+            $settings = $this->settings();
+            $saved_text = (string) $settings['server_membership_rules'];
+            if (is_wp_error($this->parse_server_membership_rules($saved_text, $parsed_lines))) {
+                return new WP_REST_Response(array('ok' => false, 'message' => 'The saved server rules are invalid. Review them in Discord Bridge settings.'), 409);
+            }
+            $rules = array();
+            $matching_lines = array();
+            foreach ($parsed_lines as $index => $line) {
+                if ($line['server_id'] !== $server_id) continue;
+                $rule = $this->server_membership_rule_description($server_id, $line['conditions']);
+                $rules[$rule['id']] = $rule;
+                if ($rule['id'] === $rule_id) $matching_lines[] = $index;
+            }
+            if ($action === 'list') {
+                return new WP_REST_Response(array('ok' => true, 'rules' => array_values($rules)));
+            }
+            if ($action === 'add' && $matching_lines) {
+                return new WP_REST_Response(array('ok' => true, 'message' => 'That rule already exists.', 'rule' => $rules[$rule_id]));
+            }
+            if ($action === 'remove' && !$matching_lines) {
+                return new WP_REST_Response(array('ok' => false, 'message' => 'No matching rule was found for that server.'), 404);
+            }
+
+            if ($action === 'add') {
+                $prefix = rtrim($saved_text);
+                $settings['server_membership_rules'] = ($prefix !== '' ? $prefix . "\n" : '') . $server_id . ' = ' . $rule_text;
+            } else {
+                $lines = preg_split('/\R/', $saved_text);
+                foreach ($matching_lines as $index) unset($lines[$index]);
+                $settings['server_membership_rules'] = implode("\n", $lines);
+            }
+            if (!update_option(self::OPTION_KEY, $settings)) {
+                return new WP_REST_Response(array('ok' => false, 'message' => 'The portal could not save the rule change. Try again.'), 500);
+            }
+            return new WP_REST_Response(array(
+                'ok' => true,
+                'message' => $action === 'add' ? 'Rule added. Membership sync queued.' : 'Rule removed. Membership sync queued.',
+                'rule' => $action === 'add' ? array('id' => $rule_id, 'conditions' => $rule_text) : $rules[$rule_id],
+            ));
+        };
+
+        $result = $action === 'list' ? $read_or_update() : $this->with_server_membership_lock(0, $read_or_update);
+        return is_wp_error($result)
+            ? new WP_REST_Response(array('ok' => false, 'message' => $result->get_error_message()), 409)
+            : $result;
     }
 
     protected function server_membership_rule_match($rules, $user, &$facts) {

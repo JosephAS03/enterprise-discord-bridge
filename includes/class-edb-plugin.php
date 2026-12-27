@@ -193,7 +193,10 @@ class EDB_Plugin {
         if (isset($input['server_membership_rules']) && is_string($input['server_membership_rules'])) {
             $text = $this->sanitize_role_map_text(wp_unslash($input['server_membership_rules']));
             $rules = $this->parse_server_membership_rules($text);
-            if (is_wp_error($rules)) {
+            $revision = $input['server_membership_revision'] ?? null;
+            if (is_string($revision) && !hash_equals(hash('sha256', $old['server_membership_rules']), $revision)) {
+                add_settings_error(self::OPTION_KEY, 'edb_membership_rules_changed', 'Server membership rules changed while this page was open. Review the current rules before editing them again.');
+            } elseif (is_wp_error($rules)) {
                 add_settings_error(self::OPTION_KEY, $rules->get_error_code(), $rules->get_error_message());
             } else {
                 $out['server_membership_rules'] = $text;
@@ -307,6 +310,7 @@ class EDB_Plugin {
         echo '</div>';
 
         echo '<div class="edb-card edb-card--wide"><h2>Server Membership Rules</h2>';
+        echo '<input type="hidden" name="' . esc_attr(self::OPTION_KEY) . '[server_membership_revision]" value="' . esc_attr(hash('sha256', $settings['server_membership_rules'])) . '">';
         echo '<label for="edb-server-membership-rules">Server ID and portal conditions</label>';
         echo '<textarea id="edb-server-membership-rules" name="' . esc_attr(self::OPTION_KEY) . '[server_membership_rules]" rows="6" class="large-text code" placeholder="123456789012345678 = PATH:81 &amp; GROUP:42">' . esc_textarea($settings['server_membership_rules']) . '</textarea>';
         echo '<p class="description">Use one rule per line. Join conditions with &amp; to require all of them. Add more lines for the same server to allow other combinations. Supported conditions are PATH, GROUP, PROJECT, LOCATION, TITLE, USER (WordPress user ID), and ROLE (WordPress role slug). Paths and locations include child terms.</p>';
@@ -4063,6 +4067,11 @@ class EDB_Plugin {
             'callback' => array($this, 'rest_add_member_command'),
             'permission_callback' => '__return_true',
         ));
+        register_rest_route('edb/v1', '/server-membership-rules-command', array(
+            'methods' => 'POST',
+            'callback' => array($this, 'rest_server_membership_rules_command'),
+            'permission_callback' => '__return_true',
+        ));
         register_rest_route('edb/v1', '/discord-permissions-command', array(
             'methods' => 'POST',
             'callback' => array($this, 'rest_discord_permissions_command'),
@@ -4206,8 +4215,7 @@ class EDB_Plugin {
         $actor_user_id = $this->find_user_by_discord_id_only($actor_discord_id);
         if (!$actor_user_id) return new WP_REST_Response(array('ok' => false, 'message' => 'Your Discord account is not linked to a portal user.'), 404);
 
-        $can_manage_servers = user_can($actor_user_id, 'manage_options')
-            || (class_exists('EUM_Access') && EUM_Access::is_it_or_hr((int) $actor_user_id));
+        $can_manage_servers = $this->can_manage_discord_servers($actor_user_id);
         if ($explicit_server && !$can_manage_servers) {
             return new WP_REST_Response(array('ok' => false, 'message' => 'Only portal admins, HR, and IT can add a member by server ID.'), 403);
         }

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Enterprise Discord Bridge
  * Description: Discord OAuth, login, direct guild membership recovery, messaging center, Discord-auth password reset, and dynamic role sync add-on for the JAS Enterprises portal.
- * Version: 0.4.5
+ * Version: 0.4.6
  * Author: OpenAI
  */
 
